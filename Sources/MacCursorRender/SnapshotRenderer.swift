@@ -42,15 +42,31 @@ public enum SnapshotRenderer {
         }
     }
 
+    private static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+    private static let lightBackground = rgb(0xF5F5F5)
+    private static let darkBackground = rgb(0x262626)
+
+    /// Box allowing disjoint indexed writes from `DispatchQueue.concurrentPerform`.
+    private struct DisjointWriteBuffer<T>: @unchecked Sendable {
+        let base: UnsafeMutablePointer<T>
+    }
+
     /// Writes a PNG of every case to `directory`, for design review.
     public static func run(directory: String, packs: [StylePack]) {
         let dir = URL(fileURLWithPath: directory)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        for c in cases(for: packs) {
-            let url = dir.appendingPathComponent("\(c.name).png")
-            if let image = image(for: c) { writePNG(image, to: url) }
-            print(url.path)
+        let all = cases(for: packs)
+        var urls = [URL](repeating: dir, count: all.count)
+        urls.withUnsafeMutableBufferPointer { buf in
+            let out = DisjointWriteBuffer(base: buf.baseAddress!)
+            DispatchQueue.concurrentPerform(iterations: all.count) { i in
+                let c = all[i]
+                let url = dir.appendingPathComponent("\(c.name).png")
+                if let image = image(for: c) { writePNG(image, to: url) }
+                out.base[i] = url
+            }
         }
+        for url in urls { print(url.path) }
     }
 
     /// Renders one case at 2× into an sRGB bitmap. Deterministic: the click effect is seeded.
@@ -61,7 +77,7 @@ public enum SnapshotRenderer {
         let root = CALayer()
         root.anchorPoint = .zero
         root.bounds = CGRect(origin: .zero, size: canvas)
-        root.backgroundColor = c.palette == .forLightScreens ? rgb(0xF5F5F5) : rgb(0x262626)
+        root.backgroundColor = c.palette == .forLightScreens ? lightBackground : darkBackground
 
         let pack = c.pack
         // A shortened tail is drawn higher up, so all of it fits on the canvas.
@@ -86,7 +102,7 @@ public enum SnapshotRenderer {
                 data: nil, width: Int(canvas.width * pixelScale),
                 height: Int(canvas.height * pixelScale),
                 bitsPerComponent: 8, bytesPerRow: 0,
-                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                space: sRGB,
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return nil }
         ctx.scaleBy(x: pixelScale, y: pixelScale)
@@ -104,23 +120,33 @@ public enum SnapshotRenderer {
             ? [(0.75, false), (0.75, true)]
             : [(0.4, false), (0.75, false), (1.6, false), (0.75, true)]
         let rows: [PaletteKind] = [.forLightScreens, .forDarkScreens]
+        let total = rows.count * columns.count
+        var rendered = [CGImage?](repeating: nil, count: total)
+        rendered.withUnsafeMutableBufferPointer { buf in
+            let out = DisjointWriteBuffer(base: buf.baseAddress!)
+            DispatchQueue.concurrentPerform(iterations: total) { idx in
+                let r = idx / columns.count
+                let c = idx % columns.count
+                let col = columns[c]
+                let one = Case(pack: pack, palette: rows[r], size: col.size, click: col.click)
+                out.base[idx] = image(for: one)
+            }
+        }
         guard
             let ctx = CGContext(
                 data: nil, width: Int(cell.width) * columns.count,
                 height: Int(cell.height) * rows.count, bitsPerComponent: 8, bytesPerRow: 0,
-                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                space: sRGB,
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return nil }
         ctx.interpolationQuality = .high
-        for (r, palette) in rows.enumerated() {
-            for (c, col) in columns.enumerated() {
-                let one = Case(pack: pack, palette: palette, size: col.size, click: col.click)
-                guard let image = image(for: one) else { continue }
-                // Row 0 (light) at the top; CG's origin is bottom-left.
-                let y = CGFloat(rows.count - 1 - r) * cell.height
+        for r in 0..<rows.count {
+            // Row 0 (light) at the top; CG's origin is bottom-left.
+            let y = CGFloat(rows.count - 1 - r) * cell.height
+            for c in 0..<columns.count {
+                guard let img = rendered[r * columns.count + c] else { continue }
                 ctx.draw(
-                    image, in: CGRect(origin: CGPoint(x: CGFloat(c) * cell.width, y: y), size: cell)
-                )
+                    img, in: CGRect(origin: CGPoint(x: CGFloat(c) * cell.width, y: y), size: cell))
             }
         }
         return ctx.makeImage()

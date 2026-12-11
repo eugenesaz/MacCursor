@@ -13,7 +13,7 @@ public enum ClickSynth {
 
     /// Samples for a generated kind, or nil for `.pop` (the app loads the system sound).
     public static func samples(for kind: ClickSoundKind) -> [Float]? {
-        let raw: [Float]
+        var raw: [Float]
         switch kind {
         case .tap: raw = tap()
         case .tick: raw = tick()
@@ -21,7 +21,8 @@ public enum ClickSynth {
         case .boop: raw = boop()
         case .pop: return nil
         }
-        return leveled(raw, to: level * trim(kind))
+        levelInPlace(&raw, to: level * trim(kind))
+        return raw
     }
 
     // MARK: The sounds
@@ -29,38 +30,102 @@ public enum ClickSynth {
     /// A soft, low thump with a touch of noise, like a fingertip on a desk.
     private static func tap() -> [Float] {
         var noise = Noise(seed: 1, smoothing: 0.25)
-        return render(duration: 0.060, attack: 0.0015) { t in
-            0.6 * sin(2 * .pi * 190 * t) * exp(-t / 0.018) + 0.4 * noise.next() * exp(-t / 0.004)
+        let dt = 1.0 / sampleRate
+        let w = 2.0 * .pi * 190.0 * dt
+        let cosW = cos(w)
+        let sinW = sin(w)
+        var s = 0.0
+        var c = 1.0
+        let dTone = exp(-dt / 0.018)
+        let dNoise = exp(-dt / 0.004)
+        var eTone = 1.0
+        var eNoise = 1.0
+        return render(duration: 0.060, attack: 0.0015) {
+            let out = 0.6 * s * eTone + 0.4 * noise.next() * eNoise
+            let ns = s * cosW + c * sinW
+            c = c * cosW - s * sinW
+            s = ns
+            eTone *= dTone
+            eNoise *= dNoise
+            return out
         }
     }
 
     /// A tiny, high tick, like a watch.
     private static func tick() -> [Float] {
         var noise = Noise(seed: 2, smoothing: 0.9)
-        return render(duration: 0.030, attack: 0.0008) { t in
-            0.7 * sin(2 * .pi * 2600 * t) * exp(-t / 0.0035) + 0.3 * noise.next() * exp(-t / 0.002)
+        let dt = 1.0 / sampleRate
+        let w = 2.0 * .pi * 2600.0 * dt
+        let cosW = cos(w)
+        let sinW = sin(w)
+        var s = 0.0
+        var c = 1.0
+        let dTone = exp(-dt / 0.0035)
+        let dNoise = exp(-dt / 0.002)
+        var eTone = 1.0
+        var eNoise = 1.0
+        return render(duration: 0.030, attack: 0.0008) {
+            let out = 0.7 * s * eTone + 0.3 * noise.next() * eNoise
+            let ns = s * cosW + c * sinW
+            c = c * cosW - s * sinW
+            s = ns
+            eTone *= dTone
+            eNoise *= dNoise
+            return out
         }
     }
 
     /// A short, woody knock: a falling low tone, an overtone and a noise strike.
     private static func knock() -> [Float] {
         var noise = Noise(seed: 3, smoothing: 0.4)
+        let dt = 1.0 / sampleRate
+        let twoPiOverRate = 2.0 * .pi * dt
+        let wOver = 2.0 * .pi * 920.0 * dt
+        let cosOver = cos(wOver)
+        let sinOver = sin(wOver)
+        var sOver = 0.0
+        var cOver = 1.0
+        let dPitch = exp(-dt / 0.01)
+        let dMain = exp(-dt / 0.025)
+        let dOver = exp(-dt / 0.012)
+        let dNoise = exp(-dt / 0.003)
+        var ePitch = 1.0
+        var eMain = 1.0
+        var eOver = 1.0
+        var eNoise = 1.0
         var phase = 0.0
-        return render(duration: 0.090, attack: 0.001) { t in
-            let f = 300 + 60 * exp(-t / 0.01)
-            phase += 2 * .pi * f / sampleRate
-            return sin(phase) * exp(-t / 0.025) + 0.5 * sin(2 * .pi * 920 * t) * exp(-t / 0.012)
-                + 0.4 * noise.next() * exp(-t / 0.003)
+        return render(duration: 0.090, attack: 0.001) {
+            let f = 300.0 + 60.0 * ePitch
+            phase += twoPiOverRate * f
+            let out =
+                sin(phase) * eMain + 0.5 * sOver * eOver + 0.4 * noise.next() * eNoise
+            let ns = sOver * cosOver + cOver * sinOver
+            cOver = cOver * cosOver - sOver * sinOver
+            sOver = ns
+            ePitch *= dPitch
+            eMain *= dMain
+            eOver *= dOver
+            eNoise *= dNoise
+            return out
         }
     }
 
     /// A round, cartoon "boop" that slides down in pitch.
     private static func boop() -> [Float] {
+        let dt = 1.0 / sampleRate
+        let twoPiOverRate = 2.0 * .pi * dt
+        let dPitch = exp(-dt / 0.02)
+        let dAmp = exp(-dt / 0.03)
+        var ePitch = 1.0
+        var eAmp = 1.0
         var phase = 0.0
-        return render(duration: 0.080, attack: 0.004) { t in
-            let f = 380 + 300 * exp(-t / 0.02)
-            phase += 2 * .pi * f / sampleRate
-            return sin(phase) * exp(-t / 0.03)
+        return render(duration: 0.080, attack: 0.004) {
+            let f = 380.0 + 300.0 * ePitch
+            phase += twoPiOverRate * f
+            let out = sin(phase) * eAmp
+            ePitch *= dPitch
+            eAmp *= dAmp
+            return out
         }
     }
 
@@ -68,17 +133,31 @@ public enum ClickSynth {
 
     /// Runs `wave` for each sample and applies a linear attack and a 5 ms fade-out.
     private static func render(
-        duration: Double, attack: Double, wave: (Double) -> Double
+        duration: Double, attack: Double, wave: () -> Double
     ) -> [Float] {
         let count = Int(duration * sampleRate)
         let attackCount = max(1, Int(attack * sampleRate))
+        let invAttack = 1.0 / Double(attackCount)
         var out = [Float](repeating: 0, count: count)
-        for i in 0..<count {
-            let t = Double(i) / sampleRate
-            let a = min(1, Double(i) / Double(attackCount))
-            out[i] = Float(wave(t) * a)
+        out.withUnsafeMutableBufferPointer { buf in
+            for i in 0..<count {
+                let a = i < attackCount ? Double(i) * invAttack : 1.0
+                buf[i] = Float(wave() * a)
+            }
+            let fadeCount = min(Int(0.005 * sampleRate), count)
+            if fadeCount > 0 {
+                let start = count - fadeCount
+                if fadeCount == 1 {
+                    buf[start] = 0
+                } else {
+                    let invDen = 1.0 / Float(fadeCount - 1)
+                    for i in 0..<fadeCount {
+                        buf[start + i] *= Float(fadeCount - 1 - i) * invDen
+                    }
+                }
+            }
         }
-        return trimmed(out, maxCount: count, fadeCount: Int(0.005 * sampleRate))
+        return out
     }
 
     /// How loud a short sound is heard: the RMS of its loudest 20 ms (or of the whole sound,
@@ -87,34 +166,56 @@ public enum ClickSynth {
     public static func loudness(of samples: [Float]) -> Float {
         let window = min(samples.count, Int(0.020 * sampleRate))
         guard window > 0 else { return 0 }
-        var sum = samples.prefix(window).reduce(0) { $0 + Double($1 * $1) }
-        var best = sum
-        for i in window..<samples.count {
-            sum +=
-                Double(samples[i] * samples[i]) - Double(samples[i - window] * samples[i - window])
-            best = max(best, sum)
+        return samples.withUnsafeBufferPointer { buf in
+            var sum = 0.0
+            for i in 0..<window {
+                let x = Double(buf[i])
+                sum += x * x
+            }
+            var best = sum
+            for i in window..<buf.count {
+                let add = Double(buf[i])
+                let sub = Double(buf[i - window])
+                sum += add * add - sub * sub
+                if sum > best { best = sum }
+            }
+            return Float(sqrt(max(best, 0) / Double(window)))
         }
-        return Float(sqrt(max(best, 0) / Double(window)))
     }
 
     /// `samples` scaled so `loudness(of:)` is `target`. Silence stays silent.
     public static func leveled(_ samples: [Float], to target: Float) -> [Float] {
+        var out = samples
+        levelInPlace(&out, to: target)
+        return out
+    }
+
+    private static func levelInPlace(_ samples: inout [Float], to target: Float) {
         let now = loudness(of: samples)
-        guard now > 0 else { return samples }
+        guard now > 0 else { return }
         let k = target / now
-        return samples.map { $0 * k }
+        samples.withUnsafeMutableBufferPointer { buf in
+            for i in 0..<buf.count { buf[i] *= k }
+        }
     }
 
     /// At most `maxCount` samples, with the last `fadeCount` (or fewer, for a shorter sound)
     /// faded linearly down to exactly zero.
     public static func trimmed(_ samples: [Float], maxCount: Int, fadeCount: Int) -> [Float] {
-        var out = Array(samples.prefix(maxCount))
-        let n = min(fadeCount, out.count)
+        let count = min(samples.count, maxCount)
+        var out = Array(samples.prefix(count))
+        let n = min(fadeCount, count)
         guard n > 0 else { return out }
-        let start = out.count - n
-        for i in 0..<n {
-            let w = n == 1 ? 0 : Float(n - 1 - i) / Float(n - 1)
-            out[start + i] *= w
+        let start = count - n
+        out.withUnsafeMutableBufferPointer { buf in
+            if n == 1 {
+                buf[start] = 0
+            } else {
+                let invDen = 1.0 / Float(n - 1)
+                for i in 0..<n {
+                    buf[start + i] *= Float(n - 1 - i) * invDen
+                }
+            }
         }
         return out
     }
@@ -122,8 +223,30 @@ public enum ClickSynth {
     /// The average of the channels, sample by sample (all channels the same length).
     public static func mono(_ channels: [[Float]]) -> [Float] {
         guard let first = channels.first else { return [] }
+        let n = first.count
+        if channels.count == 1 { return first }
+        if channels.count == 2 {
+            let second = channels[1]
+            return [Float](unsafeUninitializedCapacity: n) { out, initialized in
+                first.withUnsafeBufferPointer { a in
+                    second.withUnsafeBufferPointer { b in
+                        for i in 0..<n { out[i] = (a[i] + b[i]) * 0.5 }
+                    }
+                }
+                initialized = n
+            }
+        }
         let k = 1 / Float(channels.count)
-        return first.indices.map { i in channels.reduce(0) { $0 + $1[i] } * k }
+        var out = [Float](repeating: 0, count: n)
+        out.withUnsafeMutableBufferPointer { dst in
+            for ch in channels {
+                ch.withUnsafeBufferPointer { src in
+                    for i in 0..<n { dst[i] += src[i] }
+                }
+            }
+            for i in 0..<n { dst[i] *= k }
+        }
+        return out
     }
 }
 

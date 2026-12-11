@@ -35,8 +35,11 @@ public enum PackArchive {
     /// Writes a pack file holding `files` at its root. The same input always gives the same
     /// bytes (sorted names, fixed timestamps), so the gallery can compare SHA-256s.
     public static func write(files: [String: Data]) -> Data {
+        let approx = files.values.reduce(0) { $0 + $1.count }
         var out = Data()
+        out.reserveCapacity(approx + files.count * 128 + 64)
         var central = Data()
+        central.reserveCapacity(files.count * 80)
         let names = files.keys.sorted { a, b in
             // style.json first, so tools that peek at the start find the manifest.
             a == Manifest.file ? true : b == Manifest.file ? false : a < b
@@ -113,7 +116,7 @@ public enum PackArchive {
     private struct Reader {
         let data: Data
 
-        init(_ data: Data) { self.data = Data(data) }  // zero-based indices
+        init(_ data: Data) { self.data = data }
 
         func files() throws -> [String: Data] {
             guard data.count <= maxArchiveBytes else {
@@ -209,7 +212,10 @@ public enum PackArchive {
                 let external = u32(p + 38)
                 let local = Int(u32(p + 42))
                 guard p + 46 + nameLen <= e,
-                    let name = String(data: data[(p + 46)..<(p + 46 + nameLen)], encoding: .utf8)
+                    let name = String(
+                        data: data[
+                            (data.startIndex + p + 46)..<(data.startIndex + p + 46 + nameLen)],
+                        encoding: .utf8)
                 else {
                     throw problem("is damaged (bad file name)")
                 }
@@ -247,13 +253,17 @@ public enum PackArchive {
             guard start + e.compressedSize <= data.count else {
                 throw problem("is damaged (\(e.name) is cut short)")
             }
-            let body = data[start..<(start + e.compressedSize)]
+            let body = data[
+                (data.startIndex + start)..<(data.startIndex + start + e.compressedSize)]
             let out: Data
             switch e.method {
             case 0:
                 out = Data(body)
             case 8:
-                guard let inflated = PackArchive.inflate(body, limit: limit) else {
+                guard
+                    let inflated = PackArchive.inflate(
+                        body, limit: limit, expectedSize: min(e.size, limit))
+                else {
                     throw PackProblem(
                         file: name, "is damaged or larger than \(limit / 1024) KB when unpacked")
                 }
@@ -281,18 +291,21 @@ public enum PackArchive {
     // MARK: Deflate
 
     /// Inflates raw deflate data, stopping (and returning nil) past `limit` bytes of output.
-    static func inflate(_ input: Data, limit: Int) -> Data? {
-        process(input, operation: COMPRESSION_STREAM_DECODE, limit: limit)
+    static func inflate(_ input: Data, limit: Int, expectedSize: Int = 0) -> Data? {
+        process(
+            input, operation: COMPRESSION_STREAM_DECODE, limit: limit, expectedSize: expectedSize)
     }
 
     static func deflate(_ input: Data) -> Data? {
-        process(input, operation: COMPRESSION_STREAM_ENCODE, limit: input.count * 2 + 1024)
+        process(
+            input, operation: COMPRESSION_STREAM_ENCODE, limit: input.count * 2 + 1024,
+            expectedSize: min(input.count, 64 * 1024))
     }
 
     private static func process(
-        _ input: Data, operation: compression_stream_operation, limit: Int
+        _ input: Data, operation: compression_stream_operation, limit: Int, expectedSize: Int
     ) -> Data? {
-        let chunk = 64 * 1024
+        let chunk = min(max(expectedSize, 4096), 64 * 1024)
         let dst = UnsafeMutablePointer<UInt8>.allocate(capacity: chunk)
         defer { dst.deallocate() }
         var stream = compression_stream(
@@ -302,6 +315,7 @@ public enum PackArchive {
         defer { compression_stream_destroy(&stream) }
 
         var output = Data()
+        if expectedSize > 0 { output.reserveCapacity(min(expectedSize, limit)) }
         let ok: Bool = input.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
             guard let base = raw.bindMemory(to: UInt8.self).baseAddress else {
                 return operation == COMPRESSION_STREAM_ENCODE
@@ -332,18 +346,55 @@ public enum PackArchive {
     }
 }
 
-/// CRC-32 (IEEE), as zip uses.
+/// CRC-32 (IEEE), as zip uses, accelerated via a flat slice-by-4 lookup table.
 enum CRC32 {
-    private static let table: [UInt32] = (0..<256).map { n in
-        var c = UInt32(n)
-        for _ in 0..<8 { c = c & 1 != 0 ? 0xEDB8_8320 ^ (c >> 1) : c >> 1 }
-        return c
-    }
+    private static let flatTable: ContiguousArray<UInt32> = {
+        var t = ContiguousArray<UInt32>(repeating: 0, count: 1024)
+        for n in 0..<256 {
+            var c = UInt32(n)
+            for _ in 0..<8 { c = c & 1 != 0 ? 0xEDB8_8320 ^ (c >> 1) : c >> 1 }
+            t[n] = c
+        }
+        for n in 0..<256 {
+            let c1 = t[Int(t[n] & 0xFF)] ^ (t[n] >> 8)
+            let c2 = t[Int(c1 & 0xFF)] ^ (c1 >> 8)
+            let c3 = t[Int(c2 & 0xFF)] ^ (c2 >> 8)
+            t[256 + n] = c1
+            t[512 + n] = c2
+            t[768 + n] = c3
+        }
+        return t
+    }()
 
     static func checksum(_ data: Data) -> UInt32 {
-        var c: UInt32 = 0xFFFF_FFFF
-        for b in data { c = table[Int((c ^ UInt32(b)) & 0xFF)] ^ (c >> 8) }
-        return c ^ 0xFFFF_FFFF
+        data.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+            let count = raw.count
+            return flatTable.withUnsafeBufferPointer { tbl in
+                let t = tbl.baseAddress!
+                var c: UInt32 = 0xFFFF_FFFF
+                var i = 0
+                while i + 4 <= count {
+                    let word =
+                        UInt32(base[i])
+                        | (UInt32(base[i + 1]) << 8)
+                        | (UInt32(base[i + 2]) << 16)
+                        | (UInt32(base[i + 3]) << 24)
+                    c ^= word
+                    c =
+                        t[768 + Int(c & 0xFF)]
+                        ^ t[512 + Int((c >> 8) & 0xFF)]
+                        ^ t[256 + Int((c >> 16) & 0xFF)]
+                        ^ t[Int((c >> 24) & 0xFF)]
+                    i += 4
+                }
+                while i < count {
+                    c = t[Int((c ^ UInt32(base[i])) & 0xFF)] ^ (c >> 8)
+                    i += 1
+                }
+                return c ^ 0xFFFF_FFFF
+            }
+        }
     }
 }
 

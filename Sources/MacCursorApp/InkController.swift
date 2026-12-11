@@ -9,16 +9,25 @@ import QuartzCore
 @MainActor
 final class InkController {
     static let maxLasting = 200
+    private static let strokeColors: [InkColor: CGColor] = Dictionary(
+        uniqueKeysWithValues: InkColor.allCases.map { color in
+            let c = color.rgb
+            return (color, CGColor(srgbRed: c.red, green: c.green, blue: c.blue, alpha: 1))
+        })
 
     private let settings: DrawSettings
     private var gesture = InkGesture()
     private var current: (stroke: InkStroke, layer: CAShapeLayer, mode: InkMode, overlay: Overlay)?
+    private var strokeDirty = false
     private var lasting: [CAShapeLayer] = []
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     private var retry: Timer?
     /// A clearing right-click is down: its drags and release are claimed too.
     private var clearing = false
+    /// Cached primary display top edge (`NSScreen.screens.first?.frame.maxY`), avoiding
+    /// AppKit screen queries inside the high-rate `CGEventTap` callback.
+    var primaryScreenMaxY: CGFloat = NSScreen.screens.first?.frame.maxY ?? 0
 
     /// The overlay to draw on at a point (AppKit global coordinates); nil where drawing isn't
     /// possible (no display there, screen locked).
@@ -74,11 +83,11 @@ final class InkController {
         switch type {
         case .leftMouseDown:
             return isReady && InkMode(keys: HeldKeys(event.flags)) != nil
-                && overlayAt(Self.appKitPoint(event.location)) != nil
+                && overlayAt(appKitPoint(event.location)) != nil
         case .leftMouseUp: return isDrawing
         case .rightMouseDown:
             return isReady && InkMode.rightClickClears(keys: HeldKeys(event.flags))
-                && overlayAt(Self.appKitPoint(event.location)) != nil
+                && overlayAt(appKitPoint(event.location)) != nil
         case .rightMouseDragged, .rightMouseUp: return clearing
         default: return false
         }
@@ -87,10 +96,23 @@ final class InkController {
     /// Removes all ink, fading and lasting, on every display.
     func clear(overlays: [Overlay]) {
         current = nil
+        strokeDirty = false
         lasting.removeAll()
         for overlay in overlays {
             for layer in overlay.inkLayer.sublayers ?? [] { layer.removeFromSuperlayer() }
         }
+    }
+
+    /// Whether the active stroke on `overlay` has new points waiting to be committed.
+    func hasDirtyPath(for overlay: Overlay) -> Bool {
+        strokeDirty && current?.overlay === overlay
+    }
+
+    /// Commits any coalesced stroke points for `overlay` inside the caller's `CATransaction`.
+    func flushDirtyPath(for overlay: Overlay) {
+        guard strokeDirty, let c = current, c.overlay === overlay else { return }
+        strokeDirty = false
+        c.layer.path = c.stroke.path
     }
 
     // MARK: Events
@@ -102,7 +124,7 @@ final class InkController {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return false
         case .leftMouseDown:
-            let p = Self.appKitPoint(event.location)
+            let p = appKitPoint(event.location)
             guard settings.isOn, let overlay = overlayAt(p),
                 let mode = gesture.down(keys: HeldKeys(event.flags))
             else { return false }
@@ -114,7 +136,7 @@ final class InkController {
             return true
         case .leftMouseDragged:
             guard gesture.isActive else { return false }
-            let p = Self.appKitPoint(event.location)
+            let p = appKitPoint(event.location)
             draw(mode: gesture.drag(keys: HeldKeys(event.flags)), at: p)
             lastDrawingPosition = p
             staleSystemPosition = nil
@@ -123,13 +145,13 @@ final class InkController {
         case .leftMouseUp:
             guard gesture.up() else { return false }
             endStroke()
-            lastDrawingPosition = Self.appKitPoint(event.location)
+            lastDrawingPosition = appKitPoint(event.location)
             staleSystemPosition = NSEvent.mouseLocation
             onDraw()
             return true
         case .rightMouseDown:
             guard settings.isOn, InkMode.rightClickClears(keys: HeldKeys(event.flags)),
-                overlayAt(Self.appKitPoint(event.location)) != nil
+                overlayAt(appKitPoint(event.location)) != nil
             else { return false }
             clearing = true
             onClear()
@@ -153,10 +175,9 @@ final class InkController {
         }
         guard var c = current, c.stroke.add(c.overlay.local(p)) else { return }
         current = c
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        c.layer.path = c.stroke.path
-        CATransaction.commit()
+        // Coalesce `CAShapeLayer.path` commits to the display refresh (`flushDirtyPath(for:)`)
+        // so high-poll mice don't trigger Core Animation transactions inside the event tap.
+        strokeDirty = true
     }
 
     // MARK: Strokes
@@ -164,13 +185,12 @@ final class InkController {
     private func startStroke(mode: InkMode, at p: CGPoint, on overlay: Overlay) {
         let stroke = InkStroke(start: p)
         let layer = CAShapeLayer()
-        let c = settings.color.rgb
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer.frame = overlay.inkLayer.bounds
         layer.contentsScale = overlay.backingScale
         layer.fillColor = nil
-        layer.strokeColor = CGColor(srgbRed: c.red, green: c.green, blue: c.blue, alpha: 1)
+        layer.strokeColor = Self.strokeColors[settings.color]
         layer.lineWidth = settings.width.points
         layer.lineCap = .round
         layer.lineJoin = .round
@@ -178,10 +198,18 @@ final class InkController {
         overlay.inkLayer.addSublayer(layer)
         CATransaction.commit()
         current = (stroke, layer, mode, overlay)
+        strokeDirty = false
     }
 
     private func endStroke() {
         guard let c = current else { return }
+        if strokeDirty {
+            strokeDirty = false
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            c.layer.path = c.stroke.path
+            CATransaction.commit()
+        }
         current = nil
         switch c.mode {
         case .lasting:
@@ -273,8 +301,8 @@ final class InkController {
     }
 
     /// Event-tap locations have their origin at the top left of the main display, y down.
-    private static func appKitPoint(_ p: CGPoint) -> CGPoint {
-        CGPoint(x: p.x, y: (NSScreen.screens.first?.frame.maxY ?? 0) - p.y)
+    private func appKitPoint(_ p: CGPoint) -> CGPoint {
+        CGPoint(x: p.x, y: primaryScreenMaxY - p.y)
     }
 }
 

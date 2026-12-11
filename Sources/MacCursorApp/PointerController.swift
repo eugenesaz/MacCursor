@@ -41,6 +41,7 @@ extension OverlayController: PointerController {
         get { settings.pointer.size }
         set {
             settings.pointer.size = newValue
+            cachedScale = CGFloat(settings.pointer.size)
             wakeOverlays()
         }
     }

@@ -100,4 +100,16 @@ import Testing
         let p = lib.resolved(id: "dogPaw")
         #expect(p.id == "fallback.ring" && p.overlay)
     }
+
+    @Test func reloadingWithCachedBuiltinsMatchesFullLoad() throws {
+        let dir = try userFolder([("custom", "a.custom", "Custom")])
+        let full = load(dir)
+        let cached = StyleLibrary.load(
+            builtins: full.builtins, builtinFailures: full.failures, userDirectory: dir)
+        #expect(cached.builtins.map(\.id) == full.builtins.map(\.id))
+        #expect(cached.user.map(\.id) == ["a.custom"])
+        #expect(cached.pack(id: "a.custom")?.name == "Custom")
+        #expect(cached.pack(id: "dogPaw")?.id == "dogPaw")
+        #expect(cached.isBuiltin(id: "dogPaw") && !cached.isBuiltin(id: "a.custom"))
+    }
 }

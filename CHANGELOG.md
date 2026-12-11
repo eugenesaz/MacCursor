@@ -3,6 +3,19 @@
 Notes for each release, written for people using MacCursor. The newest version is at the top.
 The section for a version is what the update dialog shows.
 
+## [Unreleased]
+
+- Much lower CPU and battery use while idle and during normal pointer movement:
+  - hiding the system cursor no longer polls aggressively in the background or sends redundant updates on every mouse move;
+  - idle displays and the background mouse watcher sleep cleanly until needed, and multi-display setups only wake the screen the pointer is on;
+  - moving inside MacCursor's own menu now tracks smoothly at your display's refresh rate.
+- Lighter, smoother click animations and on-screen drawing:
+  - click ripples render directly on the GPU and finish early once faded, with fewer per-frame updates;
+  - drawing on screen smooths lines incrementally and syncs updates to your display's refresh rate instead of re-drawing on every raw mouse event.
+- Faster launch, audio and style loading:
+  - click sound audio initializes only when a sound actually plays;
+  - built-in styles load once at launch in parallel instead of being parsed twice, and custom styles and preview sheets load significantly faster.
+
 ## [0.5.2] - 2026-11-17
 
 - The menu is reorganized so it's easier to find your way around:

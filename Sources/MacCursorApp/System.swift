@@ -58,6 +58,9 @@ final class PresentationMode {
     var letsPressThrough: ((CGPoint) -> Bool)?
     /// Called when a press is held still long enough to leave the mode.
     var onHoldToExit: (() -> Void)?
+    /// Cached primary display top edge (`NSScreen.screens.first?.frame.maxY`), avoiding
+    /// AppKit screen queries inside the `CGEventTap` callback.
+    var primaryScreenMaxY: CGFloat = NSScreen.screens.first?.frame.maxY ?? 0
     var isOn: Bool { tap != nil }
     private var passingPress = false
     private var hold = HoldToExit()
@@ -126,7 +129,7 @@ final class PresentationMode {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return false
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
-            if letsPressThrough?(Self.appKitPoint(event.location)) ?? false {
+            if letsPressThrough?(appKitPoint(event.location)) ?? false {
                 passingPress = true
                 return false
             }
@@ -166,8 +169,8 @@ final class PresentationMode {
     }
 
     /// Event-tap locations have their origin at the top left of the main display, y down.
-    private static func appKitPoint(_ p: CGPoint) -> CGPoint {
-        CGPoint(x: p.x, y: (NSScreen.screens.first?.frame.maxY ?? 0) - p.y)
+    private func appKitPoint(_ p: CGPoint) -> CGPoint {
+        CGPoint(x: p.x, y: primaryScreenMaxY - p.y)
     }
 }
 

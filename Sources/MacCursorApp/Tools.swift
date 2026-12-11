@@ -105,17 +105,20 @@ enum Tools {
         guard FileManager.default.fileExists(atPath: folder, isDirectory: &isFolder),
             isFolder.boolValue
         else { return fail("\(folder) isn't a pack folder") }
-        guard validate((builtin ? ["--builtin"] : []) + [folder]) == 0,
+        let (name, result) = load(folder, builtin: builtin)
+        for w in result.warnings { eprint("warning: \(w.described(in: name))") }
+        for p in result.problems { eprint("error: \(p.described(in: name))") }
+        guard let pack = result.pack, result.problems.isEmpty,
             let manifest = try? Data(contentsOf: url.appendingPathComponent("style.json")),
             let artName = StylePackLoader.loadArtName(manifest),
-            let art = try? Data(contentsOf: url.appendingPathComponent(artName)),
-            let id = StylePackLoader.load(folder: url).pack?.id
+            let art = try? Data(contentsOf: url.appendingPathComponent(artName))
         else {
             eprint("not packed: fix the problems above first")
             return 1
         }
+        print("ok \(pack.id)")
         let data = PackArchive.write(files: ["style.json": manifest, artName: art])
-        let out = URL(fileURLWithPath: output ?? "\(id).\(PackArchive.fileExtension)")
+        let out = URL(fileURLWithPath: output ?? "\(pack.id).\(PackArchive.fileExtension)")
         do {
             try data.write(to: out, options: .atomic)
         } catch {

@@ -173,4 +173,17 @@ import Testing
         #expect(box.minX == 0 && box.maxX == 30)
         #expect(box.minY >= 0 && box.maxY <= 10)
     }
+
+    @Test func copiesStayIndependentWithCopyOnWritePath() {
+        var original = InkStroke(start: .zero)
+        original.add(CGPoint(x: 10, y: 0))
+        original.add(CGPoint(x: 20, y: 10))
+        var copy = original
+        copy.add(CGPoint(x: 100, y: 50))
+        copy.add(CGPoint(x: 200, y: 0))
+        #expect(original.path.currentPoint == CGPoint(x: 20, y: 10))
+        #expect(original.path.boundingBoxOfPath.maxX == 20)
+        #expect(copy.path.currentPoint == CGPoint(x: 200, y: 0))
+        #expect(copy.path.boundingBoxOfPath.maxX == 200)
+    }
 }

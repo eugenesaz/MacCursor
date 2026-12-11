@@ -29,10 +29,13 @@ import Testing
     }
 
     @Test func compactNumbers() throws {
-        // "1.5.5" is 1.5 then .5; "10-5" is 10 then -5; exponents.
+        // "1.5.5" is 1.5 then .5; "10-5" is 10 then -5; exponents and high precision.
         #expect(try box("M0,0L1.5.5") == CGRect(x: 0, y: 0, width: 1.5, height: 0.5))
         #expect(try box("M0 0L10-5") == CGRect(x: 0, y: -5, width: 10, height: 5))
         #expect(try box("M0 0L1e1 2E0") == CGRect(x: 0, y: 0, width: 10, height: 2))
+        let frac = try box("M0 0 L+125e-2 -0.0005000000000000001")
+        #expect(abs(frac.maxX - 1.25) < 1e-12)
+        #expect(abs(frac.minY + 0.0005) < 1e-12)
     }
 
     @Test func curvesAndReflections() throws {

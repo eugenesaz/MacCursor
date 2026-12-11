@@ -14,6 +14,8 @@ public struct StyleLibrary: Sendable {
     /// Sorted by name, for the menu.
     public private(set) var user: [StylePack] = []
     public private(set) var failures: [Failure] = []
+    private var byID: [String: StylePack] = [:]
+    private var builtinIDs: Set<String> = []
 
     /// A pack that couldn't be loaded.
     public struct Failure: Sendable, Equatable {
@@ -30,38 +32,58 @@ public struct StyleLibrary: Sendable {
 
     public var all: [StylePack] { builtins + user }
 
-    public func pack(id: String) -> StylePack? { all.first { $0.id == id } }
+    public func pack(id: String) -> StylePack? { byID[id] }
 
     /// The style to draw for a saved id: that pack, or the dog paw if it's missing or broken,
     /// or, if even the built-ins failed to load, a ring drawn in code.
     public func resolved(id: String) -> StylePack {
-        pack(id: id) ?? pack(id: Self.defaultID) ?? builtins.first ?? Self.fallback
+        byID[id] ?? byID[Self.defaultID] ?? builtins.first ?? Self.fallback
     }
 
-    public func isBuiltin(id: String) -> Bool { builtins.contains { $0.id == id } }
+    public func isBuiltin(id: String) -> Bool { builtinIDs.contains(id) }
 
     /// Loads both folders. Either may be nil or missing.
     public static func load(builtinDirectory: URL?, userDirectory: URL?) -> StyleLibrary {
-        var lib = StyleLibrary()
+        var builtins: [StylePack] = []
+        var builtinFailures: [Failure] = []
         for (name, load) in packs(in: builtinDirectory) {
             if let pack = load.pack, load.problems.isEmpty {
-                lib.builtins.append(pack)
+                builtins.append(pack)
             } else {
-                lib.failures.append(Failure(name: name, isBuiltin: true, problems: load.problems))
+                builtinFailures.append(
+                    Failure(name: name, isBuiltin: true, problems: load.problems))
             }
         }
-        lib.builtins.sort { a, b in
+        builtins.sort { a, b in
             let ia = builtinOrder.firstIndex(of: a.id) ?? Int.max
             let ib = builtinOrder.firstIndex(of: b.id) ?? Int.max
             return ia != ib ? ia < ib : a.name.localizedStandardCompare(b.name) == .orderedAscending
         }
-        var seen = Set(lib.builtins.map(\.id))
+        return load(
+            builtins: builtins, builtinFailures: builtinFailures, userDirectory: userDirectory)
+    }
+
+    /// Combines already-loaded built-in packs with the user folder, avoiding re-parsing
+    /// immutable built-in packs on every reload.
+    public static func load(
+        builtins: [StylePack], builtinFailures: [Failure] = [], userDirectory: URL?
+    ) -> StyleLibrary {
+        var lib = StyleLibrary()
+        lib.builtins = builtins
+        lib.failures = builtinFailures
+        lib.byID.reserveCapacity(builtins.count)
+        lib.builtinIDs.reserveCapacity(builtins.count)
+        for p in builtins {
+            lib.byID[p.id] = p
+            lib.builtinIDs.insert(p.id)
+        }
+        var seen = lib.builtinIDs
         for (name, load) in packs(in: userDirectory) {
             guard let pack = load.pack, load.problems.isEmpty else {
                 lib.failures.append(Failure(name: name, isBuiltin: false, problems: load.problems))
                 continue
             }
-            if lib.isBuiltin(id: pack.id) {
+            if lib.builtinIDs.contains(pack.id) {
                 lib.failures.append(
                     Failure(
                         name: name, isBuiltin: false,
@@ -96,6 +118,7 @@ public struct StyleLibrary: Sendable {
                 continue
             }
             seen.insert(pack.id)
+            lib.byID[pack.id] = pack
             lib.user.append(pack)
         }
         lib.user.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -119,12 +142,28 @@ public struct StyleLibrary: Sendable {
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
+    private struct DisjointBox<T>: @unchecked Sendable {
+        let base: UnsafeMutablePointer<T>
+    }
+
     private static func packs(in dir: URL?) -> [(String, PackLoad)] {
-        packFolders(in: dir).map { ($0.lastPathComponent, StylePackLoader.load(folder: $0)) }
+        let folders = packFolders(in: dir)
+        if folders.count <= 1 {
+            return folders.map { ($0.lastPathComponent, StylePackLoader.load(folder: $0)) }
+        }
+        var results = [(String, PackLoad)?](repeating: nil, count: folders.count)
+        results.withUnsafeMutableBufferPointer { buf in
+            let out = DisjointBox(base: buf.baseAddress!)
+            DispatchQueue.concurrentPerform(iterations: folders.count) { i in
+                let folder = folders[i]
+                out.base[i] = (folder.lastPathComponent, StylePackLoader.load(folder: folder))
+            }
+        }
+        return results.compactMap { $0 }
     }
 
     /// Used only if no built-in pack loads (a damaged app), so there is always a pointer.
-    public static var fallback: StylePack {
+    public static let fallback: StylePack = {
         let gold = StylePack.Color(rgb(0xFFD23F))
         let ring = CGPath(ellipseIn: CGRect(x: -22, y: -22, width: 44, height: 44), transform: nil)
         return StylePack(
@@ -133,5 +172,5 @@ public struct StyleLibrary: Sendable {
             overlay: true,
             click: .init(
                 ripple: gold, particles: .init(StylePackLoader.dot, color: gold, outlined: false)))
-    }
+    }()
 }

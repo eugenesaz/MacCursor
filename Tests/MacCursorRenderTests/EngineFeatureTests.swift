@@ -112,4 +112,27 @@ import Testing
         #expect(rocket.details[1].color.forDarkScreens == rocket.details[1].color.forLightScreens)
         #expect(rocket.details[0].color.forDarkScreens != rocket.details[0].color.forLightScreens)
     }
+
+    @Test func clickEffectEndsWhenLastVisiblePartFinishes() {
+        // Ring slow click: ripple only -> done at 0.45 s.
+        let ring = ClickEffect(
+            tip: .zero, angle: 0, pack: BuiltinPacks.pack("ring"), palette: .forLightScreens,
+            intensity: 1, scale: 1, contentsScale: 2, start: 0, seed: 1)
+        #expect(ring.update(now: 0.44))
+        #expect(!ring.update(now: 0.45))
+
+        // Rocket click: ripple + particles, no stamp -> done at 0.70 s.
+        let rocketFX = ClickEffect(
+            tip: .zero, angle: 0, pack: rocket, palette: .forLightScreens,
+            intensity: 1, scale: 1, contentsScale: 2, start: 0, seed: 1)
+        #expect(rocketFX.update(now: 0.69))
+        #expect(!rocketFX.update(now: 0.70))
+
+        // Dog paw click: has stamp -> runs the full 1.10 s.
+        let dogFX = ClickEffect(
+            tip: .zero, angle: 0, pack: BuiltinPacks.pack("dogPaw"), palette: .forLightScreens,
+            intensity: 1, scale: 1, contentsScale: 2, start: 0, seed: 1)
+        #expect(dogFX.update(now: 1.09))
+        #expect(!dogFX.update(now: 1.10))
+    }
 }

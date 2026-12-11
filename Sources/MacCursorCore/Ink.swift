@@ -71,12 +71,37 @@ public struct InkGesture: Sendable {
 public struct InkStroke: Sendable {
     /// Points closer than this to the previous one are skipped.
     public static let minStep: CGFloat = 1.5
+    private static let minStepSquared: CGFloat = minStep * minStep
     /// A longer line carries on as a new stroke, so redrawing the path stays cheap.
     public static let maxPoints = 1000
 
     public private(set) var points: [CGPoint]
+    private var storage: PathStorage
 
-    public init(start: CGPoint) { points = [start] }
+    /// Copy-on-write prefix path holding all committed quadratic segments up to the last midpoint.
+    /// Read-only during `path` access, and copied on write before any mutation in `add(_:)`, so
+    /// sharing `InkStroke` values across threads is safe.
+    private final class PathStorage: @unchecked Sendable {
+        let prefix: CGMutablePath
+
+        init(start: CGPoint) {
+            let p = CGMutablePath()
+            p.move(to: start)
+            prefix = p
+        }
+
+        init(copying other: PathStorage) {
+            prefix = other.prefix.mutableCopy() ?? CGMutablePath()
+        }
+    }
+
+    public init(start: CGPoint) {
+        var pts: [CGPoint] = []
+        pts.reserveCapacity(64)
+        pts.append(start)
+        points = pts
+        storage = PathStorage(start: start)
+    }
 
     public var isFull: Bool { points.count >= Self.maxPoints }
     public var last: CGPoint { points[points.count - 1] }
@@ -85,30 +110,34 @@ public struct InkStroke: Sendable {
     /// Returns whether it was added.
     @discardableResult
     public mutating func add(_ p: CGPoint) -> Bool {
-        guard !isFull, hypot(p.x - last.x, p.y - last.y) >= Self.minStep else { return false }
+        let prev = last
+        let dx = p.x - prev.x
+        let dy = p.y - prev.y
+        guard !isFull, dx * dx + dy * dy >= Self.minStepSquared else { return false }
         points.append(p)
+        let n = points.count
+        if n >= 3 {
+            if !isKnownUniquelyReferenced(&storage) {
+                storage = PathStorage(copying: storage)
+            }
+            if n == 3 {
+                storage.prefix.addLine(to: mid(points[0], prev))
+            }
+            storage.prefix.addQuadCurve(to: mid(prev, p), control: prev)
+        }
         return true
     }
 
     /// Quadratic curves through the midpoints of the samples, with the samples as control
     /// points. A single point is a zero-length line, which round caps draw as a dot.
     public var path: CGPath {
-        let path = CGMutablePath()
-        let first = points[0]
-        path.move(to: first)
-        guard points.count > 2 else {
-            path.addLine(to: last)
-            return path
-        }
-        path.addLine(to: mid(first, points[1]))
-        for i in 1..<(points.count - 1) {
-            path.addQuadCurve(to: mid(points[i], points[i + 1]), control: points[i])
-        }
+        let path = storage.prefix.mutableCopy() ?? CGMutablePath()
         path.addLine(to: last)
         return path
     }
 
+    @inline(__always)
     private func mid(_ a: CGPoint, _ b: CGPoint) -> CGPoint {
-        CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
+        CGPoint(x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5)
     }
 }

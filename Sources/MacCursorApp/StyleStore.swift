@@ -24,6 +24,10 @@ final class StyleStore {
     }
 
     private(set) var library: StyleLibrary
+    /// Built-in packs are immutable inside the app bundle; parsed once at launch and reused on
+    /// every user-folder reload.
+    private let builtinPacks: [StylePack]
+    private let builtinFailures: [StyleLibrary.Failure]
     /// Called on the main thread after the library changes.
     var onChange: (() -> Void)?
 
@@ -35,7 +39,10 @@ final class StyleStore {
     private init() {
         // Built-ins load synchronously at launch (a few milliseconds), so the first frame
         // already shows the chosen built-in style.
-        library = StyleLibrary.load(builtinDirectory: Self.builtinDirectory, userDirectory: nil)
+        let initial = StyleLibrary.load(builtinDirectory: Self.builtinDirectory, userDirectory: nil)
+        library = initial
+        builtinPacks = initial.builtins
+        builtinFailures = initial.failures
         for f in library.failures { log("built-in style failed: \(f.messages)") }
     }
 
@@ -46,7 +53,11 @@ final class StyleStore {
         try? FileManager.default.createDirectory(
             at: Self.userDirectory, withIntermediateDirectories: true)
         PackInstall.cleanLeftovers(in: Self.userDirectory)
-        reload()
+        // Skip the redundant background reload and style refresh at launch when no custom styles
+        // are installed; FSEvents still triggers `reload()` as soon as any pack is added.
+        if !StyleLibrary.packFolders(in: Self.userDirectory).isEmpty {
+            reload()
+        }
         guard watcher == nil else { return }
         let w = StyleFolderWatcher(directory: Self.userDirectory) {
             Task { @MainActor in StyleStore.shared.reload() }
@@ -55,14 +66,16 @@ final class StyleStore {
         watcher = w
     }
 
-    /// Re-reads every pack off the main thread, then swaps the library in.
+    /// Re-reads user packs off the main thread (reusing cached built-ins), then swaps the library in.
     func reload() {
         generation += 1
         let mine = generation
-        let builtin = Self.builtinDirectory
+        let builtins = builtinPacks
+        let failures = builtinFailures
         let user = Self.userDirectory
         loadQueue.async {
-            let lib = StyleLibrary.load(builtinDirectory: builtin, userDirectory: user)
+            let lib = StyleLibrary.load(
+                builtins: builtins, builtinFailures: failures, userDirectory: user)
             Task { @MainActor in
                 let store = StyleStore.shared
                 guard mine == store.generation else { return }
@@ -75,12 +88,13 @@ final class StyleStore {
         }
     }
 
-    /// Re-reads every pack right away, on the main thread: after an import or removal the
+    /// Re-reads user packs right away, on the main thread: after an import or removal the
     /// user has just asked for, so the menu and pointer are up to date before the next click.
     func reloadNow() {
         generation += 1
         library = StyleLibrary.load(
-            builtinDirectory: Self.builtinDirectory, userDirectory: Self.userDirectory)
+            builtins: builtinPacks, builtinFailures: builtinFailures,
+            userDirectory: Self.userDirectory)
         onChange?()
     }
 

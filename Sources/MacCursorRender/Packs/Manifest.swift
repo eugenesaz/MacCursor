@@ -114,8 +114,7 @@ struct Manifest {
         }
 
         if let id = r.string(top, "id", "") {
-            if id.range(of: #"^[A-Za-z][A-Za-z0-9._-]{0,63}$"#, options: .regularExpression) == nil
-            {
+            if !Self.isValidID(id) {
                 r.fail(
                     "id",
                     "must start with a letter and use only letters, digits, \".\", \"_\" or \"-\" (at most 64; got \(r.got(id)))"
@@ -141,9 +140,7 @@ struct Manifest {
         }
         m.version = r.string(top, "version", "", required: false)
         if let art = r.string(top, "art", "") {
-            if art.range(of: #"^[A-Za-z0-9_-][A-Za-z0-9._-]*\.svg$"#, options: .regularExpression)
-                == nil
-            {
+            if !Self.isValidArtFileName(art) {
                 r.fail(
                     "art", "must be a file name ending in .svg, with no folders (got \(r.got(art)))"
                 )
@@ -289,6 +286,42 @@ struct Manifest {
         }
         return (m, r.problems, r.warnings)
     }
+
+    /// Matches `^[A-Za-z][A-Za-z0-9._-]{0,63}$` without regex compilation.
+    private static func isValidID(_ s: String) -> Bool {
+        let utf8 = s.utf8
+        guard let first = utf8.first, utf8.count <= 64, isASCIILetter(first) else { return false }
+        for b in utf8.dropFirst() {
+            guard isASCIILetter(b) || isASCIIDigit(b) || b == 0x2E || b == 0x5F || b == 0x2D else {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Matches `^[A-Za-z0-9_-][A-Za-z0-9._-]*\.svg$` without regex compilation.
+    private static func isValidArtFileName(_ s: String) -> Bool {
+        let utf8 = s.utf8
+        guard utf8.count >= 5, s.hasSuffix(".svg") else { return false }
+        let stem = utf8.dropLast(4)
+        guard let first = stem.first,
+            isASCIILetter(first) || isASCIIDigit(first) || first == 0x5F || first == 0x2D
+        else { return false }
+        for b in stem.dropFirst() {
+            guard isASCIILetter(b) || isASCIIDigit(b) || b == 0x2E || b == 0x5F || b == 0x2D else {
+                return false
+            }
+        }
+        return true
+    }
+
+    @inline(__always)
+    private static func isASCIILetter(_ b: UInt8) -> Bool {
+        (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
+    }
+
+    @inline(__always)
+    private static func isASCIIDigit(_ b: UInt8) -> Bool { b >= 0x30 && b <= 0x39 }
 }
 
 /// Typed reads from parsed JSON that record a problem, with its key path, for every mismatch.
@@ -308,7 +341,9 @@ final class JSONReader {
         prefix.isEmpty ? key : "\(prefix).\(key)"
     }
 
-    func isBool(_ n: NSNumber) -> Bool { CFGetTypeID(n) == CFBooleanGetTypeID() }
+    private static let boolTypeID = CFBooleanGetTypeID()
+
+    func isBool(_ n: NSNumber) -> Bool { CFGetTypeID(n) == Self.boolTypeID }
 
     /// A short description of a JSON value, for "(got …)".
     func got(_ v: Any) -> String {
@@ -324,7 +359,13 @@ final class JSONReader {
 
     /// Unknown keys are warnings, so packs made for a newer app still load.
     func allow(_ o: [String: Any], _ prefix: String, _ keys: Set<String>) {
-        for k in o.keys.sorted() where !keys.contains(k) {
+        var unknown: [String]?
+        for k in o.keys where !keys.contains(k) {
+            if unknown == nil { unknown = [k] } else { unknown!.append(k) }
+        }
+        guard var extra = unknown else { return }
+        extra.sort()
+        for k in extra {
             warnings.append(
                 PackProblem(
                     file: file, location: "\"\(join(prefix, k))\"", "isn't a known key; ignored"))
@@ -363,19 +404,20 @@ final class JSONReader {
         _ o: [String: Any], _ key: String, _ prefix: String, _ range: ClosedRange<CGFloat>,
         required: Bool = true
     ) -> CGFloat? {
-        let path = join(prefix, key)
         guard let v = o[key] else {
-            if required { fail(path, "is missing") }
+            if required { fail(join(prefix, key), "is missing") }
             return nil
+        }
+        if let n = v as? NSNumber, !isBool(n) {
+            let d = n.doubleValue
+            if d.isFinite {
+                let f = CGFloat(d)
+                if range.contains(f) { return f }
+            }
         }
         let lo = String(format: "%g", Double(range.lowerBound))
         let hi = String(format: "%g", Double(range.upperBound))
-        if let n = v as? NSNumber, !isBool(n), n.doubleValue.isFinite,
-            range.contains(CGFloat(n.doubleValue))
-        {
-            return CGFloat(n.doubleValue)
-        }
-        fail(path, "must be a number from \(lo) to \(hi) (got \(got(v)))")
+        fail(join(prefix, key), "must be a number from \(lo) to \(hi) (got \(got(v)))")
         return nil
     }
 
@@ -448,14 +490,47 @@ final class JSONReader {
     }
 
     static func color(hex: String) -> CGColor? {
-        guard hex.hasPrefix("#") else { return nil }
-        var digits = String(hex.dropFirst())
-        guard digits.allSatisfy(\.isHexDigit) else { return nil }
-        if digits.count == 3 { digits = digits.map { "\($0)\($0)" }.joined() }
-        if digits.count == 6 { digits += "FF" }
-        guard digits.count == 8, let v = UInt32(digits, radix: 16) else { return nil }
+        let utf8 = hex.utf8
+        guard let first = utf8.first, first == UInt8(ascii: "#") else { return nil }
+        let digits = utf8.dropFirst()
+        let count = digits.count
+        guard count == 3 || count == 6 || count == 8 else { return nil }
+        var v: UInt32 = 0
+        for b in digits {
+            let nibble: UInt32
+            if b >= 0x30 && b <= 0x39 {
+                nibble = UInt32(b - 0x30)
+            } else if b >= 0x41 && b <= 0x46 {
+                nibble = UInt32(b - 0x41 + 10)
+            } else if b >= 0x61 && b <= 0x66 {
+                nibble = UInt32(b - 0x61 + 10)
+            } else {
+                return nil
+            }
+            v = (v << 4) | nibble
+        }
+        let r: UInt32
+        let g: UInt32
+        let b: UInt32
+        let a: UInt32
+        if count == 3 {
+            r = ((v >> 8) & 0xF) * 17
+            g = ((v >> 4) & 0xF) * 17
+            b = (v & 0xF) * 17
+            a = 255
+        } else if count == 6 {
+            r = (v >> 16) & 0xFF
+            g = (v >> 8) & 0xFF
+            b = v & 0xFF
+            a = 255
+        } else {
+            r = (v >> 24) & 0xFF
+            g = (v >> 16) & 0xFF
+            b = (v >> 8) & 0xFF
+            a = v & 0xFF
+        }
         return CGColor(
-            srgbRed: CGFloat((v >> 24) & 0xFF) / 255, green: CGFloat((v >> 16) & 0xFF) / 255,
-            blue: CGFloat((v >> 8) & 0xFF) / 255, alpha: CGFloat(v & 0xFF) / 255)
+            srgbRed: CGFloat(r) / 255, green: CGFloat(g) / 255,
+            blue: CGFloat(b) / 255, alpha: CGFloat(a) / 255)
     }
 }

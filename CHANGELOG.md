@@ -3,7 +3,7 @@
 Notes for each release, written for people using MacCursor. The newest version is at the top.
 The section for a version is what the update dialog shows.
 
-## [Unreleased]
+## [0.5.3] - 2026-12-10
 
 - Much lower CPU and battery use while idle and during normal pointer movement:
   - hiding the system cursor no longer polls aggressively in the background or sends redundant updates on every mouse move;

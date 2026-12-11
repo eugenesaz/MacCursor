@@ -5,6 +5,7 @@ public struct HoldToExit: Sendable {
     public static let duration: Double = 2
     /// How far the pointer may drift, in points, before the hold no longer counts.
     public static let tolerance: CGFloat = 8
+    private static let toleranceSquared: CGFloat = tolerance * tolerance
 
     private var press: (at: CGPoint, time: Double)?
 
@@ -16,7 +17,9 @@ public struct HoldToExit: Sendable {
 
     public mutating func moved(to p: CGPoint) {
         guard let press else { return }
-        if hypot(p.x - press.at.x, p.y - press.at.y) > Self.tolerance { self.press = nil }
+        let dx = p.x - press.at.x
+        let dy = p.y - press.at.y
+        if dx * dx + dy * dy > Self.toleranceSquared { self.press = nil }
     }
 
     public mutating func up() { press = nil }

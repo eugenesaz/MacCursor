@@ -28,24 +28,32 @@ public enum StylePackLoader {
 
     /// Loads the pack in `folder`. Only `style.json` and the art file it names are read.
     public static func load(folder: URL) -> PackLoad {
-        var files: [String: Data] = [:]
-        var problems: [PackProblem] = []
+        let manifestData: Data
         let manifestURL = folder.appendingPathComponent(Manifest.file)
         switch readFile(manifestURL, limit: Manifest.maxBytes) {
-        case .success(let d): files[Manifest.file] = d
+        case .success(let d): manifestData = d
         case .failure(let p):
-            problems.append(PackProblem(file: Manifest.file, p.message))
-            return PackLoad(pack: nil, problems: problems, warnings: [])
+            return PackLoad(
+                pack: nil, problems: [PackProblem(file: Manifest.file, p.message)], warnings: [])
         }
-        // The art file name comes from the manifest; peek at it without the full checks.
-        let artName = artFileName(files[Manifest.file] ?? Data()) ?? SVGArt.file
+        // Parse the manifest once up front so we know which art file to read without parsing
+        // `style.json` a second time inside `load(files:)`.
+        let parsed = Manifest.read(manifestData)
+        guard let manifest = parsed.0 else {
+            return PackLoad(pack: nil, problems: parsed.problems, warnings: parsed.warnings)
+        }
+        var files: [String: Data] = [Manifest.file: manifestData]
+        var problems: [PackProblem] = []
+        let artName = manifest.artFile
         if isPlainFileName(artName) {
             switch readFile(folder.appendingPathComponent(artName), limit: maxArtBytes) {
             case .success(let d): files[artName] = d
             case .failure(let p): problems.append(PackProblem(file: artName, p.message))
             }
         }
-        var result = load(files: files)
+        var result = finishLoad(
+            manifest: manifest, manifestProblems: parsed.problems, warnings: parsed.warnings,
+            files: files)
         // A file that couldn't be read is reported once, not again as "missing".
         let unread = Set(problems.map(\.file))
         result.problems =
@@ -63,11 +71,19 @@ public enum StylePackLoader {
                 pack: nil, problems: [PackProblem(file: Manifest.file, "is missing")], warnings: [])
         }
         let (read, manifestProblems, warnings) = Manifest.read(json)
+        guard let m = read else {
+            return PackLoad(pack: nil, problems: manifestProblems, warnings: warnings)
+        }
+        return finishLoad(
+            manifest: m, manifestProblems: manifestProblems, warnings: warnings, files: files)
+    }
+
+    private static func finishLoad(
+        manifest m: Manifest, manifestProblems: [PackProblem], warnings: [PackProblem],
+        files: [String: Data]
+    ) -> PackLoad {
         var problems = manifestProblems
         var allWarnings = warnings
-        guard let m = read else {
-            return PackLoad(pack: nil, problems: problems, warnings: warnings)
-        }
 
         let artFile = m.artFile
         guard let svgData = files[artFile] else {
@@ -202,10 +218,9 @@ public enum StylePackLoader {
         return PackLoad(pack: pack, problems: [], warnings: allWarnings)
     }
 
-    /// The built-in 6 pt particle dot, centred.
-    static var dot: CGPath {
-        CGPath(ellipseIn: CGRect(x: -3, y: -3, width: 6, height: 6), transform: nil)
-    }
+    /// The built-in 6 pt particle dot, centred. Immutable CGPath, safe across threads.
+    nonisolated(unsafe) static let dot: CGPath = CGPath(
+        ellipseIn: CGRect(x: -3, y: -3, width: 6, height: 6), transform: nil)
 
     static func isPlainFileName(_ name: String) -> Bool {
         !name.isEmpty && !name.hasPrefix(".") && !name.contains("/") && !name.contains("\\")
@@ -248,7 +263,11 @@ extension CGPath {
     /// Number of drawing commands (moves, lines, curves, closes).
     var segmentCount: Int {
         var n = 0
-        applyWithBlock { _ in n += 1 }
+        withUnsafeMutablePointer(to: &n) { ptr in
+            apply(info: ptr) { info, _ in
+                info?.assumingMemoryBound(to: Int.self).pointee += 1
+            }
+        }
         return n
     }
 }

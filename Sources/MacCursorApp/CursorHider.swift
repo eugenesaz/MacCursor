@@ -1,4 +1,5 @@
 import AppKit
+import Synchronization
 
 /// Hides and shows the system cursor while another app is in front.
 @MainActor
@@ -55,10 +56,13 @@ final class SkyLightCursorHider: CursorHiding {
     }
 
     nonisolated static let cursorName = "io.github.eugenesaz.maccursor.blank"
+    nonisolated private static let cursorNameCString: ContiguousArray<CChar> = ContiguousArray(
+        cursorName.utf8CString)
 
     private let api: API
     private var watcher: Watcher?
     private var monitor: Any?
+    private var appObserver: NSObjectProtocol?
     var isHidden: Bool { watcher != nil }
 
     private init(api: API) { self.api = api }
@@ -103,9 +107,9 @@ final class SkyLightCursorHider: CursorHiding {
             let blank = ctx.makeImage()
         else { return }
         var seed = 0
-        let err = Self.cursorName.withCString {
+        let err = Self.cursorNameCString.withUnsafeBufferPointer { buf in
             api.register(
-                cid, $0, true, true, 1, [blank] as CFArray, size, .zero, &seed,
+                cid, buf.baseAddress!, true, true, 1, [blank] as CFArray, size, .zero, &seed,
                 CGRect(origin: .zero, size: size), 0, 0)
         }
         log("hide system cursor: register=\(err)")
@@ -115,24 +119,35 @@ final class SkyLightCursorHider: CursorHiding {
         watcher = w
         w.apply()
         let t = Thread { w.run() }
-        t.qualityOfService = .userInteractive
+        t.qualityOfService = .userInitiated
+        t.name = "MacCursor.CursorHider"
         t.start()
-        // Re-apply right away on pointer activity, without waiting for the next poll.
+        // Re-apply right away on pointer activity when the window server actually changed the
+        // cursor seed, avoiding redundant WindowServer IPC on every mouse-move event.
         monitor = NSEvent.addGlobalMonitorForEvents(matching: [
             .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
             .leftMouseDown, .leftMouseUp,
-        ]) { _ in w.apply() }
+        ]) { _ in w.applyIfChanged() }
+        // Catch keyboard-driven app switches (⌘Tab) immediately even while the backstop poll
+        // sleeps longer during idle periods.
+        appObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { _ in w.applyIfChanged() }
     }
 
     private func show() {
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
+        if let appObserver { NSWorkspace.shared.notificationCenter.removeObserver(appObserver) }
+        appObserver = nil
         guard let w = watcher else { return }
         w.stop()
         watcher = nil
         let cid = api.connection()
         _ = api.dock?(cid, false)
-        _ = Self.cursorName.withCString { api.remove?(cid, $0, true) }
+        _ = Self.cursorNameCString.withUnsafeBufferPointer {
+            api.remove?(cid, $0.baseAddress!, true)
+        }
         _ = api.setSystem(cid, 0)  // back to the arrow
         log("show system cursor")
     }
@@ -141,49 +156,73 @@ final class SkyLightCursorHider: CursorHiding {
     private final class Watcher: @unchecked Sendable {
         private let api: API
         private let cid: Int32
-        private let lock = NSLock()
+        private let condition = NSCondition()
         private var running = true
-        private var lastSeed: Int32
+        private let lastSeed: Atomic<Int32>
 
         init(api: API, cid: Int32) {
             self.api = api
             self.cid = cid
-            lastSeed = api.seed()
+            lastSeed = Atomic(api.seed())
         }
 
         func apply() {
-            lock.lock()
-            defer { lock.unlock() }
-            guard running else { return }
+            condition.lock()
+            if running { applyLocked() }
+            condition.unlock()
+        }
+
+        /// Lock-free fast path for high-rate mouse monitors: avoids both mutex locking and
+        /// WindowServer IPC unless the cursor seed actually changed.
+        func applyIfChanged() {
+            let current = api.seed()
+            if current == lastSeed.load(ordering: .relaxed) { return }
+            condition.lock()
+            if running, current != lastSeed.load(ordering: .relaxed) {
+                applyLocked()
+            }
+            condition.unlock()
+        }
+
+        private func applyLocked() {
             var seed = 0
-            _ = SkyLightCursorHider.cursorName.withCString { api.setRegistered(cid, $0, &seed) }
-            lastSeed = api.seed()
+            _ = SkyLightCursorHider.cursorNameCString.withUnsafeBufferPointer {
+                api.setRegistered(cid, $0.baseAddress!, &seed)
+            }
+            lastSeed.store(api.seed(), ordering: .relaxed)
         }
 
         func stop() {
-            lock.lock()
+            condition.lock()
             running = false
-            lock.unlock()
+            condition.signal()
+            condition.unlock()
         }
 
-        /// Polls fast right after a change (pointer moving), slower when idle. Pointer
-        /// events also re-apply right away (see `hide()`), so the idle poll only catches
-        /// changes without movement, such as switching apps from the keyboard.
+        /// Adaptive backstop poll: fast right after a cursor change (catching async app cursor
+        /// updates), backing off smoothly to 10 Hz when idle so E-cores can sleep. Pointer events
+        /// and app switches also call `applyIfChanged()` directly for zero-latency re-hiding.
         func run() {
             var quiet = 0
             while true {
-                lock.lock()
-                let alive = running
-                let changed = api.seed() != lastSeed
-                lock.unlock()
-                guard alive else { return }
-                if changed {
-                    apply()
-                    quiet = 0
-                } else {
-                    quiet = min(quiet + 1, 601)
+                let current = api.seed()
+                condition.lock()
+                guard running else {
+                    condition.unlock()
+                    return
                 }
-                usleep(quiet > 600 ? 16_000 : 400)
+                if current != lastSeed.load(ordering: .relaxed) {
+                    applyLocked()
+                    quiet = 0
+                } else if quiet < 80 {
+                    quiet += 1
+                }
+                let delay: TimeInterval =
+                    quiet < 25 ? 0.002 : (quiet < 50 ? 0.008 : (quiet < 80 ? 0.050 : 0.100))
+                _ = condition.wait(until: Date(timeIntervalSinceNow: delay))
+                let alive = running
+                condition.unlock()
+                if !alive { return }
             }
         }
     }

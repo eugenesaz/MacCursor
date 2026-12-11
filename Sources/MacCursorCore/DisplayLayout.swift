@@ -11,8 +11,22 @@ public struct DisplayLayout: Sendable {
     /// (`NSMouseInRect`, not flipped): x in [minX, maxX), y in (minY, maxY]. A point in a
     /// gap between displays goes to the nearest one.
     public func index(containing p: CGPoint) -> Int? {
-        if let i = frames.firstIndex(where: { Self.contains($0, p) }) { return i }
-        return frames.indices.min { Self.distance(p, frames[$0]) < Self.distance(p, frames[$1]) }
+        let count = frames.count
+        if count == 0 { return nil }
+        if count == 1 { return 0 }
+        for i in 0..<count where Self.contains(frames[i], p) {
+            return i
+        }
+        var bestIndex = 0
+        var bestDist = Self.distance(p, frames[0])
+        for i in 1..<count {
+            let d = Self.distance(p, frames[i])
+            if d < bestDist {
+                bestDist = d
+                bestIndex = i
+            }
+        }
+        return bestIndex
     }
 
     /// `p` relative to the display's bottom-left corner.

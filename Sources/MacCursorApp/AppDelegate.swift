@@ -228,8 +228,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: Menu
 
-    func menuWillOpen(_ menu: NSMenu) { menuIsOpen = true }
-    func menuDidClose(_ menu: NSMenu) { menuIsOpen = false }
+    func menuWillOpen(_ menu: NSMenu) {
+        menuIsOpen = true
+        controller.setMenuOpen(true)
+    }
+    func menuDidClose(_ menu: NSMenu) {
+        menuIsOpen = false
+        controller.setMenuOpen(false)
+    }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
@@ -269,7 +275,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         case .style(let id):
             let library = StyleStore.shared.library
-            guard let pack = library.all.first(where: { $0.id == id }) else { return }
+            guard let pack = library.pack(id: id) else { return }
             let i = checked(pack.name, #selector(pickSkin(_:)), id == state.selectedStyleID)
             i.representedObject = id
             if !pack.author.isEmpty && !library.isBuiltin(id: id) {
@@ -433,19 +439,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return i
     }
 
+    private static let swatches: [InkColor: NSImage] = Dictionary(
+        uniqueKeysWithValues: InkColor.allCases.map { color in
+            let c = color.rgb
+            let image = NSImage(size: NSSize(width: 12, height: 12), flipped: false) { rect in
+                let dot = NSBezierPath(ovalIn: rect.insetBy(dx: 1, dy: 1))
+                NSColor(srgbRed: c.red, green: c.green, blue: c.blue, alpha: 1).setFill()
+                dot.fill()
+                NSColor.gray.setStroke()
+                dot.lineWidth = 0.5
+                dot.stroke()
+                return true
+            }
+            return (color, image)
+        })
+
     /// A filled circle of the ink color, outlined so white and black show on any menu.
-    private func swatch(_ color: InkColor) -> NSImage {
-        let c = color.rgb
-        return NSImage(size: NSSize(width: 12, height: 12), flipped: false) { rect in
-            let dot = NSBezierPath(ovalIn: rect.insetBy(dx: 1, dy: 1))
-            NSColor(srgbRed: c.red, green: c.green, blue: c.blue, alpha: 1).setFill()
-            dot.fill()
-            NSColor.gray.setStroke()
-            dot.lineWidth = 0.5
-            dot.stroke()
-            return true
-        }
-    }
+    private func swatch(_ color: InkColor) -> NSImage { Self.swatches[color]! }
 
     private func item(_ title: String, _ action: Selector, key: String = "") -> NSMenuItem {
         let i = NSMenuItem(title: title, action: action, keyEquivalent: key)

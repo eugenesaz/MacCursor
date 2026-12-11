@@ -18,8 +18,8 @@ final class ClickSoundPlayer {
     private static let popURL = URL(fileURLWithPath: "/System/Library/Sounds/Pop.aiff")
 
     private let settings = Settings.shared
-    private let engine = AVAudioEngine()
-    private let format = AVAudioFormat(
+    private var engine: AVAudioEngine?
+    private lazy var format = AVAudioFormat(
         standardFormatWithSampleRate: ClickSynth.sampleRate, channels: 1)!
     private var voices: [Voice] = []
     private var buffers: [ClickSoundKind: AVAudioPCMBuffer] = [:]
@@ -27,13 +27,21 @@ final class ClickSoundPlayer {
     private var lastPreview: CFTimeInterval = 0
     private var configObserver: NSObjectProtocol?
 
-    init() {
+    init() {}
+
+    /// Builds the CoreAudio graph lazily on the first sound played, so launch pays zero
+    /// CoreAudio setup cost and an app with click sound disabled keeps no audio units alive.
+    private func ensureEngine() -> AVAudioEngine {
+        if let engine { return engine }
+        let engine = AVAudioEngine()
+        voices.reserveCapacity(Self.voiceCount)
         for _ in 0..<Self.voiceCount {
             let v = Voice()
             engine.attach(v.player)
             engine.attach(v.speed)
             voices.append(v)
         }
+        self.engine = engine
         connect()
         // Output device changes (headphones, a new default output) stop the engine; the next
         // click reconnects and starts it again.
@@ -42,6 +50,7 @@ final class ClickSoundPlayer {
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.connect() }
         }
+        return engine
     }
 
     /// A real click. `recentClicks` counts the clicks in the last 1.2 s, this one included.
@@ -65,36 +74,45 @@ final class ClickSoundPlayer {
         let mood = settings.mood
         let gain = mix.gain(recentClicks: recentClicks, mood: mood)
         guard gain > 0, let buffer = buffer(for: kind) else { return }
+        let engine = ensureEngine()
         if !engine.isRunning {
             do { try engine.start() } catch { return }
         }
         let rate = mix.pitch(mood: mood, jitter: .random(in: -1...1))
         let now = CACurrentMediaTime()
         // An idle voice, or the one closest to finishing.
-        let i = voices.indices.min { voices[$0].endsAt < voices[$1].endsAt }!
-        let v = voices[i]
+        var bestIndex = 0
+        var earliest = voices[0].endsAt
+        for idx in 1..<voices.count where voices[idx].endsAt < earliest {
+            earliest = voices[idx].endsAt
+            bestIndex = idx
+        }
+        let v = voices[bestIndex]
         v.player.stop()
         v.player.volume = Float(gain)
         v.speed.rate = Float(rate)
         v.player.scheduleBuffer(buffer)
         v.player.play()
-        voices[i].endsAt = now + Double(buffer.frameLength) / ClickSynth.sampleRate / rate
+        voices[bestIndex].endsAt = now + Double(buffer.frameLength) / ClickSynth.sampleRate / rate
         scheduleIdlePause()
     }
 
     private func scheduleIdlePause() {
         idleTimer?.invalidate()
-        idleTimer = Timer.scheduledTimer(withTimeInterval: Self.idlePause, repeats: false) {
+        let timer = Timer.scheduledTimer(withTimeInterval: Self.idlePause, repeats: false) {
             [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 for v in self.voices { v.player.stop() }
-                self.engine.pause()
+                self.engine?.pause()
             }
         }
+        timer.tolerance = 0.5
+        idleTimer = timer
     }
 
     private func connect() {
+        guard let engine else { return }
         for v in voices {
             engine.connect(v.player, to: v.speed, format: format)
             engine.connect(v.speed, to: engine.mainMixerNode, format: format)
@@ -139,13 +157,29 @@ final class ClickSoundPlayer {
             (try? file.read(into: b)) != nil,
             let data = b.floatChannelData
         else { return nil }
-        let n = Int(b.frameLength)
-        let channels = (0..<Int(b.format.channelCount)).map {
-            Array(UnsafeBufferPointer(start: data[$0], count: n))
-        }
         let rate = ClickSynth.sampleRate
-        let cut = ClickSynth.trimmed(
-            ClickSynth.mono(channels), maxCount: Int(0.35 * rate), fadeCount: Int(0.04 * rate))
+        let maxCount = Int(0.35 * rate)
+        let n = min(Int(b.frameLength), maxCount)
+        let channelCount = Int(b.format.channelCount)
+        guard n > 0, channelCount > 0 else { return nil }
+        let mono = [Float](unsafeUninitializedCapacity: n) { dst, initialized in
+            if channelCount == 1 {
+                dst.baseAddress!.update(from: data[0], count: n)
+            } else if channelCount == 2 {
+                let c0 = data[0]
+                let c1 = data[1]
+                for i in 0..<n { dst[i] = (c0[i] + c1[i]) * 0.5 }
+            } else {
+                let k = 1 / Float(channelCount)
+                for i in 0..<n {
+                    var sum: Float = 0
+                    for ch in 0..<channelCount { sum += data[ch][i] }
+                    dst[i] = sum * k
+                }
+            }
+            initialized = n
+        }
+        let cut = ClickSynth.trimmed(mono, maxCount: maxCount, fadeCount: Int(0.04 * rate))
         return ClickSynth.leveled(cut, to: ClickSynth.level)
     }
 }

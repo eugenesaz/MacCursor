@@ -24,12 +24,14 @@ struct SVGArt {
         "image", "use", "text", "style", "script", "foreignObject", "iframe", "a", "feImage",
     ]
 
+    private static let doctypeBytes = Data("<!DOCTYPE".utf8)
+    private static let entityBytes = Data("<!ENTITY".utf8)
+    private static let ignoredAttributes = ["clip-path", "mask", "filter"]
+
     static func read(_ data: Data, file: String = SVGArt.file) -> SVGArt {
         var art = SVGArt()
         // Entities can expand without bound and DTDs can point at other files: refuse both.
-        if data.range(of: Data("<!DOCTYPE".utf8)) != nil
-            || data.range(of: Data("<!ENTITY".utf8)) != nil
-        {
+        if data.range(of: doctypeBytes) != nil || data.range(of: entityBytes) != nil {
             art.problems.append(
                 PackProblem(file: file, "must not contain a DOCTYPE or ENTITY declaration"))
             return art
@@ -50,22 +52,52 @@ struct SVGArt {
         }
         art.problems = reader.problems
         art.warnings = reader.warnings
-        art.paths = reader.paths.mapValues { $0 as CGPath }
+        art.paths = reader.paths
         art.evenOdd = reader.evenOdd
         return art
+    }
+
+    /// Zero-allocation ASCII check for `href` or `*:href`.
+    private static func isHrefAttribute(_ key: String) -> Bool {
+        let utf8 = key.utf8
+        let n = utf8.count
+        guard n >= 4 else { return false }
+        var idx = utf8.index(utf8.endIndex, offsetBy: -4)
+        if n > 4 {
+            let prev = utf8.index(before: idx)
+            guard utf8[prev] == UInt8(ascii: ":") else { return false }
+        }
+        let h = utf8[idx] | 0x20
+        idx = utf8.index(after: idx)
+        let r = utf8[idx] | 0x20
+        idx = utf8.index(after: idx)
+        let e = utf8[idx] | 0x20
+        idx = utf8.index(after: idx)
+        let f = utf8[idx] | 0x20
+        return h == UInt8(ascii: "h") && r == UInt8(ascii: "r") && e == UInt8(ascii: "e")
+            && f == UInt8(ascii: "f")
+    }
+
+    /// Zero-allocation ASCII check for `on*` event handler attributes.
+    private static func isEventHandlerAttribute(_ key: String) -> Bool {
+        let utf8 = key.utf8
+        guard utf8.count >= 2 else { return false }
+        let i0 = utf8.startIndex
+        let i1 = utf8.index(after: i0)
+        return (utf8[i0] | 0x20) == UInt8(ascii: "o") && (utf8[i1] | 0x20) == UInt8(ascii: "n")
     }
 
     private final class Reader: NSObject, XMLParserDelegate {
         let file: String
         var problems: [PackProblem] = []
         var warnings: [PackProblem] = []
-        var paths: [String: CGMutablePath] = [:]
+        var paths: [String: CGPath] = [:]
         var evenOdd: Set<String> = []
         var sawRoot = false
 
         private struct Frame {
             var transform: CGAffineTransform
-            var id: String?
+            var path: CGMutablePath?
             /// Inside defs/title/desc/metadata or another namespace: not drawn.
             var hidden: Bool
         }
@@ -91,23 +123,25 @@ struct SVGArt {
                 }
                 sawRoot = true
             }
-            if SVGArt.forbidden.contains(name) {
+            let isForbidden = SVGArt.forbidden.contains(name)
+            if isForbidden {
                 fail(name, "isn't allowed in a style pack (no images, text, styles or links)")
             }
             for key in attributes.keys {
-                let k = key.lowercased()
-                if k == "href" || k.hasSuffix(":href") {
+                if SVGArt.isHrefAttribute(key) {
                     fail(name, "must not link to anything (\(key))")
-                } else if k.hasPrefix("on") {
+                } else if SVGArt.isEventHandlerAttribute(key) {
                     fail(name, "must not have event handlers (\(key))")
                 }
             }
 
+            let isShape = SVGArt.shapes.contains(name)
+            let isContainer = !isShape && SVGArt.containers.contains(name)
             let namespaced = name.contains(":")
             var hidden =
                 (parent?.hidden ?? false) || SVGArt.skipped.contains(name) || namespaced
-                || SVGArt.forbidden.contains(name)
-            if !hidden && !SVGArt.shapes.contains(name) && !SVGArt.containers.contains(name) {
+                || isForbidden
+            if !hidden && !isShape && !isContainer {
                 // Clip paths, gradients and the like only make sense inside defs.
                 fail(name, "isn't supported; use only paths and basic shapes")
                 hidden = true
@@ -120,38 +154,41 @@ struct SVGArt {
                 case .failure(let f): fail(name, "has a bad transform: \(f.message)")
                 }
             }
-            let id = attributes["id"].flatMap { $0.isEmpty ? nil : $0 }
-            stack.append(Frame(transform: transform, id: hidden ? nil : id, hidden: hidden))
+            let id = hidden ? nil : attributes["id"].flatMap { $0.isEmpty ? nil : $0 }
+            var framePath: CGMutablePath?
+            if let id, isShape || isContainer {
+                if let existing = paths[id] {
+                    framePath = unsafeDowncast(existing, to: CGMutablePath.self)
+                } else {
+                    let created = CGMutablePath()
+                    paths[id] = created
+                    framePath = created
+                }
+            }
+            stack.append(Frame(transform: transform, path: framePath, hidden: hidden))
             guard !hidden else { return }
 
             if let id, fillRule(attributes) == "evenodd" { evenOdd.insert(id) }
-            if let id, paths[id] == nil,
-                SVGArt.containers.contains(name) || SVGArt.shapes.contains(name)
-            {
-                paths[id] = CGMutablePath()
-            }
-            for k in ["clip-path", "mask", "filter"] where attributes[k] != nil {
+            for k in SVGArt.ignoredAttributes where attributes[k] != nil {
                 warnings.append(
                     PackProblem(
                         file: file, location: "element <\(name)>", "\(k) is ignored"))
             }
-            if !warnedStroke, let s = attributes["stroke"], s != "none",
-                SVGArt.shapes.contains(name)
-            {
+            if !warnedStroke, isShape, let s = attributes["stroke"], s != "none" {
                 warnedStroke = true
                 warnings.append(
                     PackProblem(
                         file: file, location: "element <\(name)>",
                         "has a stroke, which is ignored: convert strokes to outlines"))
             }
-            guard SVGArt.shapes.contains(name) else { return }
+            guard isShape else { return }
             switch SVGShape.path(name, attributes) {
             case .failure(let f):
                 fail(name, f.message)
             case .success(let shape):
                 // The shape goes into its own id and every enclosing group's id.
                 for frame in stack {
-                    if let fid = frame.id { paths[fid]?.addPath(shape, transform: transform) }
+                    frame.path?.addPath(shape, transform: transform)
                 }
             }
         }
@@ -245,12 +282,15 @@ enum SVGShape {
                     x: try len("cx", 0) - rx, y: try len("cy", 0) - ry, width: 2 * rx,
                     height: 2 * ry), transform: nil)
         default:  // polygon, polyline
-            var s = Scanner(Array((a["points"] ?? "").utf8))
-            var pts: [CGPoint] = []
-            while true {
-                s.skipSeparators()
-                if s.atEnd { break }
-                pts.append(CGPoint(x: try s.number(), y: try s.number()))
+            let pts = try Scanner.withUTF8(of: a["points"] ?? "") {
+                (s) throws(SVGPathData.Failure) -> [CGPoint] in
+                var pts: [CGPoint] = []
+                while true {
+                    s.skipSeparators()
+                    if s.atEnd { break }
+                    pts.append(CGPoint(x: try s.number(), y: try s.number()))
+                }
+                return pts
             }
             guard pts.count >= 2 else {
                 throw SVGPathData.Failure(message: "needs at least two points")
@@ -277,13 +317,19 @@ enum SVGTransform {
                 return .failure(SVGPathData.Failure(message: "can't read \"\(rest)\""))
             }
             let name = rest[..<open].trimmingCharacters(in: .whitespaces)
-            var s = Scanner(Array(rest[rest.index(after: open)..<close].utf8))
-            var args: [CGFloat] = []
+            let argSlice = rest[rest.index(after: open)..<close]
+            let args: [CGFloat]
             do {
-                while true {
-                    s.skipSeparators()
-                    if s.atEnd { break }
-                    args.append(try s.number())
+                args = try Scanner.withUTF8(of: argSlice) {
+                    (s) throws(SVGPathData.Failure) -> [CGFloat] in
+                    var args: [CGFloat] = []
+                    args.reserveCapacity(6)
+                    while true {
+                        s.skipSeparators()
+                        if s.atEnd { break }
+                        args.append(try s.number())
+                    }
+                    return args
                 }
             } catch {
                 return .failure(error)

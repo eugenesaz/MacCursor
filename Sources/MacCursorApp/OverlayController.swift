@@ -17,6 +17,7 @@ final class Overlay {
     private var displayLink: CADisplayLink?
     private var lastPose: (mouse: CGPoint, active: Bool, scale: CGFloat, squash: CGFloat)?
     private var idleFrames = 0
+    private(set) var isPaused = false
 
     /// `onFrame` runs once per refresh of this overlay's display (up to 120 Hz on ProMotion).
     init(screen: NSScreen, onFrame: @escaping (Overlay) -> Void) {
@@ -66,30 +67,54 @@ final class Overlay {
     }
 
     /// `active`: this display shows the pointer (exactly one display does).
+    /// Returns true if this overlay just paused its display link.
+    @discardableResult
     func update(
-        mouse: CGPoint, active: Bool, now: CFTimeInterval, scale: CGFloat, squash: CGFloat
-    ) {
+        mouse: CGPoint, active: Bool, now: CFTimeInterval, scale: CGFloat, squash: CGFloat,
+        keepAwake: Bool, hasDirtyInk: Bool, flushInk: () -> Void
+    ) -> Bool {
+        let poseChanged: Bool
+        if let last = lastPose {
+            poseChanged =
+                last.active != active
+                || (active && (last.mouse != mouse || last.scale != scale || last.squash != squash))
+        } else {
+            poseChanged = true
+        }
+
         // Nothing moved and nothing is animating: skip the frame (keeps idle CPU near zero).
-        // A display without the pointer only needs to redraw when that changes.
-        if effects.isEmpty, let last = lastPose, last.active == active,
-            !active || (last.mouse == mouse && last.scale == scale && last.squash == squash)
-        {
+        // Inactive displays with no effects pause immediately once hidden.
+        if !poseChanged && effects.isEmpty && !hasDirtyInk {
+            if keepAwake && active { return false }
+            if !active {
+                pause()
+                return true
+            }
             // Still for a quarter second: stop the display link until `wake()`.
             idleFrames += 1
-            if idleFrames > 30 { displayLink?.isPaused = true }
-            return
+            if idleFrames > 20 {
+                pause()
+                return true
+            }
+            return false
         }
         idleFrames = 0
         lastPose = (mouse, active, scale, squash)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        rig.root.isHidden = !active
-        if active {
-            let p = local(mouse)
-            rig.setPose(position: p, angle: angle(at: p), scale: scale, squash: squash)
+        if poseChanged {
+            rig.root.isHidden = !active
+            if active {
+                let p = local(mouse)
+                rig.setPose(position: p, angle: angle(at: p), scale: scale, squash: squash)
+            }
         }
-        effects = effects.filter { $0.update(now: now) }
+        if hasDirtyInk { flushInk() }
+        if !effects.isEmpty {
+            effects.removeAll { !$0.update(now: now) }
+        }
+        return false
     }
 
     func addEffect(
@@ -114,12 +139,23 @@ final class Overlay {
     /// Resumes per-frame updates after the pointer moves or something starts animating.
     func wake() {
         idleFrames = 0
-        displayLink?.isPaused = false
+        if isPaused {
+            isPaused = false
+            displayLink?.isPaused = false
+        }
+    }
+
+    func pause() {
+        if !isPaused {
+            isPaused = true
+            displayLink?.isPaused = true
+        }
     }
 
     func close() {
         displayLink?.invalidate()
         displayLink = nil
+        isPaused = true
         window.orderOut(nil)
         window.close()
     }
@@ -136,6 +172,7 @@ private final class FrameTarget: NSObject {
 final class OverlayController {
     private var overlays: [Overlay] = []
     private var layout = DisplayLayout(frames: [])
+    private var activeOverlayIndex: Int?
     private var pendingRebuild: DispatchWorkItem?
     private var appearanceObservation: NSKeyValueObservation?
     private var monitors: [Any] = []
@@ -143,11 +180,16 @@ final class OverlayController {
     /// Plays the click sound; the menu uses it for previews.
     let clickSound = ClickSoundPlayer()
     private var lastClick: CFTimeInterval = -10
-    private var lastIntensity: CGFloat = 1
+    private var squashEndTime: CFTimeInterval = -10
+    private var squashAmplitude: CGFloat = 0
     private var pack = StyleStore.shared.pack(for: Settings.shared.pointer.styleID)
     private var activePalette = Palette.forLightScreens
     private var mouseWatch: Timer?
+    private var mouseWatchSuspended = true
     private var lastWatchedMouse = CGPoint(x: -1, y: -1)
+    private var menuIsOpen = false
+    /// Cached scale (`settings.pointer.size`) so the 120 Hz frame loop does zero preference lookups.
+    var cachedScale: CGFloat = CGFloat(Settings.shared.pointer.size)
     /// Why the pointer is off screen right now: locked, screen saver, another user's session.
     private var inactiveReasons: Set<String> = []
     /// True while the screen is locked, the screen saver runs or another user's session is
@@ -160,6 +202,7 @@ final class OverlayController {
     private(set) var isEnabled = false
 
     init() {
+        updatePrimaryScreenMaxY()
         presentation.onClick = { [weak self] in self?.handleClick() }
         presentation.passThrough = { [weak self] type, event in
             self?.ink.wants(type, event) ?? false
@@ -168,7 +211,7 @@ final class OverlayController {
             guard let self, !self.sessionInactive else { return nil }
             return self.activeOverlay(for: p)
         }
-        ink.onDraw = { [weak self] in self?.wakeOverlays() }
+        ink.onDraw = { [weak self] in self?.wakeForMotion() }
         ink.onClear = { [weak self] in self?.clearInk() }
         observeSession()
         NotificationCenter.default.addObserver(
@@ -177,8 +220,9 @@ final class OverlayController {
         ) { [weak self] _ in
             // Delivered on the main queue.
             MainActor.assumeIsolated {
-                guard let self, self.isEnabled else { return }
-                self.scheduleRebuild()
+                guard let self else { return }
+                self.updatePrimaryScreenMaxY()
+                if self.isEnabled { self.scheduleRebuild() }
             }
         }
     }
@@ -193,25 +237,29 @@ final class OverlayController {
                 @Sendable [weak self] _, _ in
                 Task { @MainActor in self?.checkAppearance() }
             }
-            // Backstop for motion the event monitors miss: inside our own menu (local
-            // monitors don't run during menu tracking), cursor warps. Cheap at 15 Hz.
-            let watch = Timer(timeInterval: 1.0 / 15, repeats: true) { [weak self] _ in
+            // Low-rate coalesced backstop for programmatic cursor warps when all display links
+            // have paused. Suspended (`distantFuture`) whenever any display link is running or
+            // the session is inactive, so active motion and lock screen incur zero timer wakeups.
+            let watch = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated { self?.watchMouse() }
             }
+            watch.tolerance = 0.1
+            watch.fireDate = .distantFuture
             RunLoop.main.add(watch, forMode: .common)
             mouseWatch = watch
+            mouseWatchSuspended = true
             let moves: NSEvent.EventTypeMask = [
                 .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
             ]
             if let g = NSEvent.addGlobalMonitorForEvents(
-                matching: moves, handler: { [weak self] _ in self?.wakeOverlays() })
+                matching: moves, handler: { [weak self] _ in self?.wakeForMotion() })
             {
                 monitors.append(g)
             }
             if let l = NSEvent.addLocalMonitorForEvents(
                 matching: moves,
                 handler: { [weak self] e in
-                    self?.wakeOverlays()
+                    self?.wakeForMotion()
                     return e
                 })
             {
@@ -236,17 +284,26 @@ final class OverlayController {
             appearanceObservation = nil
             mouseWatch?.invalidate()
             mouseWatch = nil
+            mouseWatchSuspended = true
             monitors.forEach(NSEvent.removeMonitor)
             monitors.removeAll()
             clearInk()
             for overlay in overlays { overlay.close() }
             overlays.removeAll()
+            activeOverlayIndex = nil
             layout = DisplayLayout(frames: [])
             presentation.disable()
         }
         updateInk()
         updateCursorVisibility()
         log("pointer \(on ? "enabled" : "disabled")")
+    }
+
+    /// Keeps the active display link awake during menu tracking (where local mouse monitors don't
+    /// fire), giving smooth native-refresh tracking inside the menu without polling when closed.
+    func setMenuOpen(_ open: Bool) {
+        menuIsOpen = open
+        if open { wakeForMotion() }
     }
 
     /// Re-read skin / color settings.
@@ -268,6 +325,7 @@ final class OverlayController {
                 animates: settings.pointer.animatesStyle)
             overlay.invalidatePose()
         }
+        suspendMouseWatch()
     }
 
     func updateCursorVisibility() {
@@ -276,6 +334,12 @@ final class OverlayController {
                 pointerOn: isEnabled && !sessionInactive,
                 settingOn: settings.pointer.hidesSystemCursor,
                 styleIsOverlay: pack.overlay))
+    }
+
+    private func updatePrimaryScreenMaxY() {
+        let maxY = NSScreen.screens.first?.frame.maxY ?? 0
+        ink.primaryScreenMaxY = maxY
+        presentation.primaryScreenMaxY = maxY
     }
 
     /// Display changes arrive in bursts (one per display and property); rebuild once after.
@@ -296,10 +360,12 @@ final class OverlayController {
     }
 
     private func rebuild() {
+        updatePrimaryScreenMaxY()
         for overlay in overlays { overlay.close() }
         overlays = NSScreen.screens.map { screen in
             Overlay(screen: screen) { [weak self] overlay in self?.frame(for: overlay) }
         }
+        activeOverlayIndex = nil
         layout = DisplayLayout(frames: overlays.map(\.frame))
         showOverlays()
         refreshStyle()
@@ -309,14 +375,30 @@ final class OverlayController {
     /// The mouse position the pointer follows (AppKit global coordinates).
     var mouseLocation: CGPoint { ink.drawingPosition ?? NSEvent.mouseLocation }
 
-    /// Pointer scale: the size setting (the mood no longer scales the pointer).
-    private var scale: CGFloat { CGFloat(settings.pointer.size) }
-
     private func watchMouse() {
+        guard !sessionInactive else {
+            suspendMouseWatch()
+            return
+        }
         let mouse = mouseLocation
         guard mouse != lastWatchedMouse else { return }
         lastWatchedMouse = mouse
-        wakeOverlays()
+        wakeForMotion()
+    }
+
+    private func suspendMouseWatch() {
+        guard !mouseWatchSuspended, let mouseWatch else { return }
+        mouseWatch.fireDate = .distantFuture
+        mouseWatchSuspended = true
+    }
+
+    private func resumeMouseWatchIfAllPaused() {
+        guard mouseWatchSuspended, !sessionInactive, let mouseWatch,
+            overlays.allSatisfy(\.isPaused)
+        else { return }
+        lastWatchedMouse = mouseLocation
+        mouseWatch.fireDate = Date(timeIntervalSinceNow: 0.25)
+        mouseWatchSuspended = false
     }
 
     /// Removes every drawn line.
@@ -368,18 +450,49 @@ final class OverlayController {
 
     /// Puts the overlays on screen, or takes them off while the session is inactive.
     private func showOverlays() {
-        for overlay in overlays {
-            if sessionInactive {
+        if sessionInactive {
+            suspendMouseWatch()
+            for overlay in overlays {
+                overlay.pause()
                 overlay.window.orderOut(nil)
-            } else {
+            }
+        } else {
+            for overlay in overlays {
                 overlay.window.orderFrontRegardless()
                 overlay.invalidatePose()
             }
+            suspendMouseWatch()
         }
+    }
+
+    /// Wakes only the display(s) affected by pointer movement, avoiding spinning inactive
+    /// monitors' `CADisplayLink`s on multi-display setups and avoiding `NSEvent.mouseLocation`
+    /// IPC on high-rate mouse events while the active display link is already running.
+    private func wakeForMotion() {
+        guard !sessionInactive, !overlays.isEmpty else { return }
+        suspendMouseWatch()
+        if overlays.count == 1 {
+            overlays[0].wake()
+            activeOverlayIndex = 0
+            return
+        }
+        if let active = activeOverlayIndex, active < overlays.count, !overlays[active].isPaused {
+            overlays[active].wake()
+            return
+        }
+        let mouse = mouseLocation
+        let idx = displayIndex(for: mouse)
+        if let idx { overlays[idx].wake() }
+        if let prev = activeOverlayIndex, prev != idx, prev < overlays.count {
+            overlays[prev].wake()
+        }
+        activeOverlayIndex = idx
     }
 
     /// Redraws on the next frame, e.g. after the size changed.
     func wakeOverlays() {
+        guard !sessionInactive else { return }
+        suspendMouseWatch()
         for overlay in overlays { overlay.wake() }
     }
 
@@ -392,34 +505,56 @@ final class OverlayController {
     /// One display refresh for one overlay.
     private func frame(for overlay: Overlay) {
         let now = CACurrentMediaTime()
-        let t = now - lastClick
-        let squash =
-            pack.overlay
-            ? 0 : t < 0.2 ? CGFloat(sin(.pi * t / 0.2)) * min(1, 0.6 + 0.2 * lastIntensity) : 0
+        let squash: CGFloat =
+            (!pack.overlay && now < squashEndTime)
+            ? CGFloat(sin(.pi * (now - lastClick) * 5.0)) * squashAmplitude
+            : 0
         let mouse = mouseLocation
-        overlay.update(
-            mouse: mouse, active: overlay === activeOverlay(for: mouse), now: now,
-            scale: scale, squash: squash)
+        let idx = displayIndex(for: mouse)
+        let isActive = idx.map { overlays[$0] === overlay } ?? false
+        if let idx, !isActive, overlays[idx].isPaused {
+            overlays[idx].wake()
+        }
+        activeOverlayIndex = idx
+        let dirtyInk = ink.hasDirtyPath(for: overlay)
+        let paused = overlay.update(
+            mouse: mouse, active: isActive, now: now,
+            scale: cachedScale, squash: squash,
+            keepAwake: menuIsOpen, hasDirtyInk: dirtyInk
+        ) {
+            ink.flushDirtyPath(for: overlay)
+        }
+        if paused {
+            resumeMouseWatchIfAllPaused()
+        }
     }
 
     private func handleClick() {
+        guard isEnabled else { return }
         // A press that draws gets no click effect or sound.
-        let keys = HeldKeys(CGEventSource.flagsState(.combinedSessionState))
-        guard isEnabled, !ink.claimsClick(keys: keys) else { return }
+        if ink.isReady || ink.isDrawing {
+            let keys = HeldKeys(CGEventSource.flagsState(.combinedSessionState))
+            if ink.claimsClick(keys: keys) { return }
+        }
         let now = CACurrentMediaTime()
-        clickTimes = clickTimes.filter { now - $0 < 1.2 } + [now]
+        clickTimes.removeAll { now - $0 >= 1.2 }
+        clickTimes.append(now)
         lastClick = now
         let mood = settings.mood
         // Faster clicking → bigger reaction.
-        lastIntensity = min(1 + CGFloat(clickTimes.count - 1) * 0.55, 3.2) * CGFloat(mood.intensity)
+        let intensity =
+            min(1 + CGFloat(clickTimes.count - 1) * 0.55, 3.2) * CGFloat(mood.intensity)
+        squashAmplitude = min(1, 0.6 + 0.2 * intensity)
+        squashEndTime = now + 0.2
         let mouse = mouseLocation
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        activeOverlay(for: mouse)?
-            .addEffect(
-                at: mouse, pack: pack, palette: activePalette, intensity: lastIntensity,
-                scale: scale,
-                now: now)
+        if let overlay = activeOverlay(for: mouse) {
+            suspendMouseWatch()
+            overlay.addEffect(
+                at: mouse, pack: pack, palette: activePalette, intensity: intensity,
+                scale: cachedScale, now: now)
+        }
         CATransaction.commit()
         clickSound.click(recentClicks: clickTimes.count)
     }

@@ -215,10 +215,15 @@ struct Scanner {
         of string: String, _ body: (inout Scanner) throws(E) -> R
     ) throws(E) -> R {
         var str = string
-        return try str.withUTF8 { (buf) throws(E) -> R in
+        let result: Result<R, E> = str.withUTF8 { buf in
             var s = Scanner(buf)
-            return try body(&s)
+            do throws(E) {
+                return .success(try body(&s))
+            } catch {
+                return .failure(error)
+            }
         }
+        return try result.get()
     }
 
     static func withUTF8<R, E: Error>(
